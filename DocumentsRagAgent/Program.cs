@@ -1,3 +1,4 @@
+using DocumentsRagAgent;
 using DocumentsRagAgent.Application.Abstractions;
 using DocumentsRagAgent.Application.Models;
 using DocumentsRagAgent.Application.UseCases;
@@ -7,128 +8,93 @@ using DocumentsRagAgent.Infrastructure.Files;
 using DocumentsRagAgent.Infrastructure.Persistence;
 using DocumentsRagAgent.Infrastructure.Text;
 using DocumentsRagAgent.Presentation;
-using Microsoft.Agents.AI;
 using Microsoft.Extensions.AI;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Options;
 
-AppConfig config = AppConfig.FromEnvironment(args);
-Directory.CreateDirectory(config.DataDirectory);
-
-using var httpClient = new HttpClient
+HostApplicationBuilder builder = new(new HostApplicationBuilderSettings
 {
-    Timeout = TimeSpan.FromSeconds(Math.Max(60, config.OllamaTimeoutSeconds)),
-};
+    Args = args,
+    ApplicationName = typeof(Program).Assembly.GetName().Name,
+    ContentRootPath = Directory.GetCurrentDirectory(),
+    DisableDefaults = true,
+});
 
-using var chatClient = new OllamaChatClient(config.OllamaEndpoint, config.ChatModel, httpClient);
-using var embeddingGenerator = new OllamaEmbeddingGenerator(config.OllamaEndpoint, config.EmbeddingModel, httpClient);
+builder.Configuration.AddEnvironmentVariables();
+builder.Configuration.AddInMemoryCollection(BuildPositionalArgumentOverrides(args));
 
-var embeddingService = new OllamaTextEmbeddingService(embeddingGenerator);
-var fileDiscoveryService = new RecursiveFileDiscoveryService();
-var textExtractor = new DocumentTextExtractor();
-var textChunker = new FixedSizeTextChunker(config.ChunkSizeChars, config.ChunkOverlapChars);
-var ingestionStateStore = new JsonKnowledgeIngestionStateStore(config.CachePath);
-var progressReporter = new ConsoleIndexingProgressReporter();
-IKnowledgeVectorStore vectorStore = config.VectorStoreProvider switch
+builder.Services.AddSingleton(sp => AppConfig.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton<IOptions<AppConfig>>(sp => Options.Create(sp.GetRequiredService<AppConfig>()));
+
+builder.Services.AddSingleton(sp =>
 {
-    "qdrant" => new QdrantKnowledgeVectorStore(httpClient, config.QdrantEndpoint, config.QdrantCollection),
-    _ => new InMemoryKnowledgeVectorStore(),
-};
-
-var indexBuilder = new KnowledgeIndexBuilder(
-    fileDiscoveryService,
-    textExtractor,
-    textChunker,
-    embeddingService,
-    ingestionStateStore,
-    vectorStore,
-    progressReporter);
-
-Console.WriteLine($"Using document folder: {config.DocumentFolder}");
-Console.WriteLine($"Chat model: {config.ChatModel}");
-Console.WriteLine($"Embedding model: {config.EmbeddingModel}");
-Console.WriteLine($"Vector store provider: {config.VectorStoreProvider}");
-Console.WriteLine("Building or loading vector index...");
-
-var indexStats = await indexBuilder.BuildOrLoadAsync(config, CancellationToken.None);
-var knowledgeSearchService = new KnowledgeSearchService(vectorStore, embeddingService);
-
-Console.WriteLine($"Indexed {indexStats.ChunkCount} chunks from {indexStats.DocumentCount} files.");
-
-var textSearchProvider = new TextSearchProvider(
-    async (query, cancellationToken) =>
+    var config = sp.GetRequiredService<AppConfig>();
+    return new HttpClient
     {
-        var hits = await knowledgeSearchService.SearchAsync(query, config.TopK, cancellationToken);
+        Timeout = TimeSpan.FromSeconds(Math.Max(60, config.OllamaTimeoutSeconds)),
+    };
+});
 
-        return hits.Select(hit => new TextSearchProvider.TextSearchResult
-        {
-            SourceName = hit.SourceName,
-            SourceLink = hit.SourcePath,
-            Text = $"[{hit.SourceName} | chunk {hit.ChunkIndex + 1}]\n{hit.Text}",
-            RawRepresentation = hit,
-        });
-    },
-    new TextSearchProviderOptions
-    {
-        SearchTime = TextSearchProviderOptions.TextSearchBehavior.BeforeAIInvoke,
-        RecentMessageMemoryLimit = 4,
-        ContextPrompt = AgentPrompts.RetrievalContextPrompt,
-        CitationsPrompt = AgentPrompts.CitationsPrompt,
-    });
-
-var agent = new ChatClientAgent(
-    chatClient,
-    new ChatClientAgentOptions
-    {
-        Id = "documents-rag-agent",
-        Name = "documents-rag-agent",
-        Description = "Answers questions using local documents with retrieval-augmented generation.",
-        AIContextProviders = [textSearchProvider],
-        ChatOptions = new ChatOptions
-        {
-            Temperature = 0.1f,
-        },
-    });
-
-var session = await agent.CreateSessionAsync();
-
-Console.WriteLine();
-Console.WriteLine("Ready. Type a question, or 'exit' to quit.");
-
-while (true)
+builder.Services.AddSingleton(sp =>
 {
-    Console.Write("\nYou: ");
-    string? input = Console.ReadLine();
+    var config = sp.GetRequiredService<AppConfig>();
+    return new OllamaChatClient(config.OllamaEndpoint, config.ChatModel, sp.GetRequiredService<HttpClient>());
+});
 
-    if (string.IsNullOrWhiteSpace(input))
+builder.Services.AddSingleton(sp =>
+{
+    var config = sp.GetRequiredService<AppConfig>();
+    return new OllamaEmbeddingGenerator(config.OllamaEndpoint, config.EmbeddingModel, sp.GetRequiredService<HttpClient>());
+});
+
+builder.Services.AddSingleton<ITextEmbeddingService, OllamaTextEmbeddingService>();
+builder.Services.AddSingleton<IFileDiscoveryService, RecursiveFileDiscoveryService>();
+builder.Services.AddSingleton<IDocumentTextExtractor, DocumentTextExtractor>();
+builder.Services.AddSingleton<IIndexingProgressReporter, ConsoleIndexingProgressReporter>();
+builder.Services.AddSingleton<IKnowledgeIngestionStateStore>(sp =>
+{
+    var config = sp.GetRequiredService<AppConfig>();
+    return new JsonKnowledgeIngestionStateStore(config.CachePath);
+});
+builder.Services.AddSingleton<ITextChunker>(sp =>
+{
+    var config = sp.GetRequiredService<AppConfig>();
+    return new FixedSizeTextChunker(config.ChunkSizeChars, config.ChunkOverlapChars);
+});
+builder.Services.AddSingleton<IKnowledgeVectorStore>(sp =>
+{
+    var config = sp.GetRequiredService<AppConfig>();
+    return config.VectorStoreProvider switch
     {
-        continue;
+        "qdrant" => new QdrantKnowledgeVectorStore(
+            sp.GetRequiredService<HttpClient>(),
+            config.QdrantEndpoint,
+            config.QdrantCollection),
+        _ => new InMemoryKnowledgeVectorStore(),
+    };
+});
+builder.Services.AddSingleton<KnowledgeIndexBuilder>();
+builder.Services.AddSingleton<KnowledgeSearchService>();
+builder.Services.AddHostedService<DocumentsRagAgentHostedService>();
+
+using IHost host = builder.Build();
+await host.RunAsync();
+
+static Dictionary<string, string?> BuildPositionalArgumentOverrides(string[] args)
+{
+    var overrides = new Dictionary<string, string?>(StringComparer.Ordinal);
+
+    if (args.Length > 0 && !string.IsNullOrWhiteSpace(args[0]))
+    {
+        overrides["OLLAMA_ENDPOINT"] = args[0];
     }
 
-    if (string.Equals(input.Trim(), "exit", StringComparison.OrdinalIgnoreCase))
+    if (args.Length > 1 && !string.IsNullOrWhiteSpace(args[1]))
     {
-        break;
+        overrides["DOCUMENT_FOLDER"] = args[1];
     }
 
-    try
-    {
-        var response = await agent.RunAsync(
-            new ChatMessage(ChatRole.User, input),
-            session,
-            new ChatClientAgentRunOptions(
-                new ChatOptions
-                {
-                    Instructions = AgentPrompts.Instructions,
-                }));
-
-        Console.WriteLine($"\nAgent:\n{response.Text}");
-    }
-    catch (TaskCanceledException)
-    {
-        Console.WriteLine(
-            $"\nRequest timed out after {Math.Max(60, config.OllamaTimeoutSeconds)} seconds. " +
-            "Increase OLLAMA_TIMEOUT_SECONDS or use a smaller prompt/model.");
-    }
-    catch (Exception ex)
-    {
-        Console.WriteLine($"\nRequest failed: {ex.Message}");
-    }
+    return overrides;
 }
